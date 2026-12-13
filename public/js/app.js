@@ -178,18 +178,45 @@ function renderListings() {
   paintChips();
   drawMarkers();
 }
-function prefetchRents() {
-  apartments.forEach(place => { if (place.kind) loadRents(place.id).then(() => { if (currentPage === 'explore') renderListings(); }); });
+let rentBatch = 0;
+function freshRent(id) {
+  const data = rentById.get(id);
+  if (data && Date.now() >= data.expires) rentById.delete(id);
+  return rentById.get(id);
 }
+
+function prefetchRents() {
+  const batch = ++rentBatch;
+  const queue = [...new Set([...orderedApartments(), ...apartments])]
+    .filter(place => place.kind && !freshRent(place.id));
+  // Leave capacity for a property opened while Explore is loading.
+  async function worker() {
+    while (queue.length && batch === rentBatch && currentPage === 'explore') {
+      await loadRents(queue.shift().id);
+      if (currentPage === 'explore' && batch === rentBatch) renderListings();
+    }
+  }
+  for (let i = 0; i < 4; i++) worker();
+}
+
+setInterval(() => {
+  if (document.hidden) return;
+  if (currentPage === 'explore') prefetchRents();
+  if (currentPage === 'place') {
+    const id = location.hash.split('/')[2];
+    if (rentById.has(id) && !freshRent(id)) renderPlace(id);
+  }
+}, 300000);
+
 function loadRents(id) {
-  if (rentById.has(id)) return Promise.resolve(rentById.get(id));
+  const cached = freshRent(id);
+  if (cached) return Promise.resolve(cached);
   if (!rentLoads.has(id)) {
     const request = fetch(`/api/rents?id=${encodeURIComponent(id)}`).then(response => response.json()).then(data => {
-      const result = data.plans ? { plans: data.plans, fetchedAt: data.fetchedAt } : { error: data.error || 'We could not read their website just now.' };
-      rentById.set(id, result);
+      const result = data.plans ? data : { error: data.error || 'We could not read their website just now.' };
       return result;
-    }).catch(() => {
-      const result = { error: 'We could not read their website just now.' };
+    }).catch(() => ({ error: 'We could not read their website just now.' })).then(result => {
+      result.expires = result.error || result.priceUnavailable ? Date.now() + 15000 : Date.parse(result.fetchedAt) + 300000;
       rentById.set(id, result);
       return result;
     }).finally(() => rentLoads.delete(id));
@@ -301,7 +328,7 @@ function renderPlace(id) {
     main.innerHTML = `<a class="back-link" href="#/explore"><span aria-hidden="true">←</span> All apartments</a><section class="place-missing"><h1>That apartment is not on this map.</h1></section>`;
     return;
   }
-  main.innerHTML = placePage(place, rentById.get(id) || null, here);
+  main.innerHTML = placePage(place, freshRent(id) || null, here);
   if (!place.kind || rentById.has(id)) return;
   loadRents(id).then(result => { if (location.hash === `#/place/${id}`) main.innerHTML = placePage(place, result, here); });
 }

@@ -24,6 +24,34 @@ const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascrip
 types['.mjs'] = 'text/javascript';
 types['.wasm'] = 'application/wasm';
 const rentCache = new Map();
+const pendingRents = new Map();
+async function fetchRents(place) {
+  const source = { id: place.id, source: place.website, sourceName: place.sourceName };
+  try {
+    const { plans } = await scrapeRents(place);
+    return { ...source, fetchedAt: new Date().toISOString(), plans, priceUnavailable: !plans.some(item => item.low > 0) };
+  } catch (error) {
+    console.warn('Rent lookup failed', place.id, error.message);
+    const plans = fallbackPlans(place);
+    if (plans) return { ...source, plans, priceUnavailable: true };
+    return { error: 'Live floor-plan pricing could not be loaded. Please try again or visit the property website.' };
+  }
+}
+
+function currentRents(place) {
+  const cached = rentCache.get(place.id);
+  if (cached && Date.now() < cached.expires) return cached.body;
+  if (!pendingRents.has(place.id)) {
+    const request = fetchRents(place).then(body => {
+      const ttl = body.error || body.priceUnavailable ? 15000 : 300000;
+      rentCache.set(place.id, { expires: Date.now() + ttl, body });
+      return body;
+    }).finally(() => pendingRents.delete(place.id));
+    pendingRents.set(place.id, request);
+  }
+  return pendingRents.get(place.id);
+}
+
 const json = (res, status, body) => {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
   res.end(JSON.stringify(body));
@@ -60,21 +88,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/rents') {
       const place = apartments.find(item => item.id === requestUrl.searchParams.get('id'));
       if (!place) { json(res, 404, { error: 'That apartment is not on this map.' }); return; }
-      const cached = rentCache.get(place.id);
-      if (cached && Date.now() - cached.at < 15 * 1000) { json(res, 200, cached.body); return; }
-      try {
-        const scraped = await scrapeRents(place);
-        const body = { id: place.id, source: place.website, sourceName: place.sourceName, fetchedAt: new Date().toISOString(), plans: scraped.plans };
-        rentCache.set(place.id, { at: Date.now(), body });
-        json(res, 200, body);
-      } catch {
-        const plans = fallbackPlans(place);
-        if (plans) {
-          const body = { id: place.id, source: place.website, sourceName: place.sourceName, fetchedAt: new Date().toISOString(), plans, priceUnavailable: true };
-          rentCache.set(place.id, { at: Date.now(), body });
-          json(res, 200, body);
-        } else json(res, 200, { error: 'Live floor-plan pricing could not be loaded. Please try again or visit the property website.' });
-      }
+      json(res, 200, await currentRents(place));
       return;
     }
     if (['/roommate-split', '/roommate-split/', '/roommate-split/index.html'].includes(pathname)) {

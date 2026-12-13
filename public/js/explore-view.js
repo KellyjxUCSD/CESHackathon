@@ -84,7 +84,7 @@ export function placeCards(list, rentById, here, origin) {
     const miles = milesBetween(originPoint, place);
     const beds = bedsSummary(place);
     const start = place.kind ? startingRent(rentById.get(place.id)) : null;
-    const price = start ? `From ${money(start)}` : (place.kind ? 'See prices' : 'See their site');
+    const price = start ? `From ${money(start)}` : (rentById.has(place.id) ? 'Check availability' : 'See prices');
     const photo = place.photo
       ? `<img class="place-photo" src="${escape(place.photo)}" alt="${escape(place.photoAlt || place.name)}" />`
       : `<span class="place-photo place-photo-fallback" aria-hidden="true">${escape(place.name.slice(0, 1))}</span>`;
@@ -95,7 +95,7 @@ export function placeCards(list, rentById, here, origin) {
           <span class="place-index">${index + 1}</span>
         </span>
         <span class="place-copy"><strong>${escape(place.name)}</strong><span class="place-meta">${escape([place.near, beds, milesLabel(miles, Boolean(here))].filter(Boolean).join(' · '))}</span></span>
-        <span class="place-price"><strong data-price-for="${escape(place.id)}">${price}</strong><span>${start || place.kind ? 'a month' : ''}</span></span>
+        <span class="place-price"><strong data-price-for="${escape(place.id)}">${price}</strong><span>${start ? 'a month' : ''}</span></span>
       </button>
       ${siteLink(place)}
     </article>`;
@@ -106,6 +106,7 @@ function planFacts(item) {
   const bits = [];
   if (item.baths) bits.push(`${item.baths} bath${item.baths === 1 ? '' : 's'}`);
   if (item.sqft) bits.push(`${item.sqft.toLocaleString()} sq ft`);
+  if (item.available === 0) bits.push('None available');
   if (item.available > 0) bits.push(`${item.available} available`);
   return bits.join(' · ');
 }
@@ -150,6 +151,7 @@ export function placePage(place, result, here) {
       ${place.photo ? `<img class="place-hero" src="${escape(place.photo)}" alt="${escape(place.photoAlt || place.name)}" />` : ''}
       <p class="place-kicker">${milesLabel(miles, Boolean(here))}</p><h1>${escape(place.name)}</h1><p class="place-address">${escape(place.address)}</p>
       <p class="place-source">${result?.plans ? (result.priceUnavailable ? `Floor plans from ${escape(place.sourceName)}${when ? `, ${when}` : ''}. Contact the property for current pricing.` : `Prices from ${escape(place.sourceName)}${when ? `, ${when}` : ''}. They can change.`) : 'Open their website to see the photos and the rent.'}</p>
+      ${result?.plans ? `<p><a class="place-website" href="${escape(place.website || place.home)}" target="_blank" rel="noreferrer">Check prices and availability</a></p>` : ''}
       ${body}
       ${result?.plans ? calculatorAction : ''}
       <p class="place-site">${siteLink(place)}</p>

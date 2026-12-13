@@ -87,7 +87,7 @@ export function parseRealpage(data) {
     beds: Number(item.bedRooms),
     baths: Number(item.bathRooms),
     sqft: Number(item.minimumSquareFeet),
-    low: item.minimumMarketRent,
+    low: item.minimumMarketRent || item.minimumRent,
     high: item.maximumMarketRent,
     deposit: item.depositAmount,
   }));
@@ -98,10 +98,11 @@ export function parseSchemaOffers(html) {
   const walk = node => {
     if (!node || typeof node !== 'object') return;
     if (Array.isArray(node)) { node.forEach(walk); return; }
-    if (node['@type'] === 'Offer' && node.itemOffered) offers.push(node);
+    if (node['@type'] === 'Offer' && node.itemOffered?.numberOfBedrooms != null
+        && (!node.priceCurrency || node.priceCurrency === 'USD')) offers.push(node);
     Object.values(node).forEach(walk);
   };
-  for (const match of String(html).matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)) {
+  for (const match of String(html).matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
     try { walk(JSON.parse(match[1])); } catch { /* A page can contain other JSON blocks. */ }
   }
   if (!offers.length) return null;
@@ -112,7 +113,7 @@ export function parseSchemaOffers(html) {
       beds: Number(item.numberOfBedrooms),
       baths: Number(item.numberOfBathroomsTotal),
       sqft: Number(item.accommodationFloorPlan?.floorSize?.value),
-      low: offer.price,
+      low: offer.price ?? offer.priceSpecification?.price,
       high: offer.price,
     });
   });
@@ -135,28 +136,81 @@ export function parseFloorplanCards(html) {
   return plans.length ? plans : null;
 }
 
+function visibleText(html) {
+  return html.replace(/<[^>]*>/g, ' ').replace(/&(?:nbsp|#160|#xA0);/gi, ' ')
+    .replace(/&(?:ndash|mdash|#8211|#8212);/gi, '-').replace(/&amp;/gi, '&')
+    .replace(/&(?:#36|dollar);/gi, '$').replace(/\s+/g, ' ').trim();
+}
+
+function cleanPage(html) {
+  return String(html).replace(/<!--[\s\S]*?-->|<(script|style|template)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+}
+
+// Require an explicit rent label or a monthly suffix. Fees and concessions
+// are often printed right beside the rent on these pages.
+function monthlyPrice(text) {
+  const labeled = /(?:starting\s+(?:at|from)|(?:base\s+)?rent(?:\s+from)?|total (?:monthly )?leasing price(?: from)?)\s*:?\s*\$\s*([\d,]+(?:\.\d{2})?)/i;
+  const monthly = /\$\s*([\d,]+(?:\.\d{2})?)\s*\/\s*mo(?:nth)?\b/i;
+  const match = labeled.exec(text) || monthly.exec(text);
+  if (!match || moneyNumber(match[1]) < 500) return {};
+  const range = text.slice(match.index + match[0].length).match(/^\s*(?:to|[-–—])\s*\$\s*([\d,]+(?:\.\d{2})?)/i);
+  return { low: match[1], high: range?.[1] };
+}
+
 export function parseCatalog(html, baseUrl) {
-  const plans = [], seen = new Set();
-  const headings = [...String(html).matchAll(/<h[2-4][^>]*>([\s\S]*?)<\/h[2-4]>/gi)];
-  for (let index = 0; index < headings.length; index += 1) {
-    const heading = headings[index];
-    const name = heading[1].replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ').trim();
-    if (!name || seen.has(name.toLowerCase())) continue;
-    const section = String(html).slice(heading.index, headings[index + 1]?.index || heading.index + 12000);
-    const facts = section.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ');
-    const bedMatch = facts.match(/(?:^|\s)(Studio|\d+)\s*(?:Bed|Bedroom)s?\b/i);
-    const bathMatch = facts.match(/(\d+(?:\.\d+)?)\s*(?:Bath|Bathroom)s?\b/i);
-    if (!bedMatch || !bathMatch) continue;
-    const source = section.match(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)/i)?.[1];
-    let image = null;
-    try { if (source) image = new URL(source.replaceAll('\\/', '/'), baseUrl).href; } catch { /* A plan can still be used without an image. */ }
-    const sqft = Number((facts.match(/([\d,]+)(?:\s*[-–to]+\s*[\d,]+)?\s*Sq\.?\s*(?:Ft)?/i) || [])[1]?.replace(/,/g, ''));
-    const price = facts.match(/(?:Starting at|Rent)\s*\$?\s*([\d,]+(?:\.\d{2})?)/i)?.[1]
-      || facts.match(/\$\s*([\d,]+(?:\.\d{2})?)(?:\s*(?:to|-)\s*\$?\s*[\d,]+)?\s*\/?\s*month/i)?.[1];
-    seen.add(name.toLowerCase());
-    plans.push(plan({ name, beds: /^studio$/i.test(bedMatch[1]) ? 0 : Number(bedMatch[1]), baths: Number(bathMatch[1]), sqft, low: price, image, url: baseUrl }));
+  const byName = new Map();
+  const page = cleanPage(html);
+  const headings = [...page.matchAll(/<h([2-5])\b[^>]*>([\s\S]*?)<\/h\1>/gi)];
+  for (const [index, heading] of headings.entries()) {
+    const name = visibleText(heading[2]);
+    if (!name || name.length > 80) continue;
+    const section = page.slice(heading.index + heading[0].length, headings[index + 1]?.index);
+    const headingHasLayout = /(?:studio|\d+\s*bed).*\d+\s*sqft/i.test(name);
+    const facts = (headingHasLayout ? name + ' ' : '') + visibleText(section).slice(0, 2200);
+    const bed = facts.match(/\b(?:studio\b|([0-9])\s*(?:bed(?:room)?s?|bd)\b)/i);
+    const bath = facts.match(/\b(\d(?:\.\d+)?)\s*(?:bath(?:room)?s?|ba)\b/i);
+    if (!bed || (!bath && !headingHasLayout) || bed.index > 300 || bath?.index > 400) continue;
+    const area = facts.match(/sq\.?\s*ft\.?\s*:?\s*([\d,]{3,})/i)?.[1]
+      || facts.match(/([\d,]+)(?:\s*[-–]\s*(?:to\s*)?[\d,]+)?\s*(?:sq\.?\s*ft|sf)\b/i)?.[1];
+    const image = section.match(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)/i)?.[1];
+    let src = null;
+    try { if (image) src = new URL(image, baseUrl).href; } catch { /* Optional image */ }
+    const item = plan({ name, beds: Number(bed[1] || 0), baths: Number(bath?.[1]),
+      sqft: moneyNumber(area), ...monthlyPrice(facts), image: src, url: baseUrl });
+    const key = name.toLowerCase();
+    if (!byName.has(key) || (!byName.get(key).low && item.low)) byName.set(key, item);
   }
-  return plans.length ? plans : null;
+  return byName.size ? [...byName.values()] : null;
+}
+
+export function parseListingText(html, place) {
+  const text = visibleText(cleanPage(html));
+  const plans = [];
+  const add = fields => plans.push(plan({ ...fields, url: place.website }));
+  if (place.kind === 'jonah') {
+    for (const row of text.split(/View Floorplan\s+/i).slice(1)) {
+      const m = row.match(/^(.{1,80}?)\s+(Studio|\d+\s*beds?)\s+([\d.]+)\s*baths?\s+([\d,]+)\s*sq\.?\s*ft\.?\s*\$\s*([\d,.]+)(?:\s*[-–]\s*\$\s*([\d,.]+))?\s*\/mo/i);
+      if (m) add({ name: m[1], beds: parseInt(m[2]) || 0, baths: +m[3], sqft: moneyNumber(m[4]), low: m[5], high: m[6] });
+    }
+  } else if (place.kind === 'units') {
+    for (const row of text.split(/Unit\s*#\s*/i).slice(1)) {
+      const m = row.match(/^([\w-]+)\s+(Studio|\d+\s*Beds?),?\s+([\d.]+)\s*Baths?\s+([\d,]+)\s*Sq\.?\s*Ft\.?\s+(.{1,65}?)\s+Total (?:Monthly )?Leasing Price/i);
+      if (m) add({ name: m[5] + ' · #' + m[1], beds: parseInt(m[2]) || 0, baths: +m[3], sqft: moneyNumber(m[4]), ...monthlyPrice(row) });
+    }
+  } else if (place.kind === 'designs') {
+    for (const m of text.matchAll(/Design\s+([E12][A-Z]\b.{0,35}?)\s+Starting at\s*\$\s*([\d,]+)\s+([\d,]+)\s*Sq\.?\s*Ft/gi)) {
+      add({ name: 'Design ' + m[1], beds: parseInt(m[1]) || 0, low: m[2], sqft: moneyNumber(m[3]) });
+    }
+  } else if (place.kind === 'equity') {
+    for (const m of text.matchAll(/\$\s*([\d,]+)\s+(\d+)\s*mo\s+(\d+)\s*Bed\s*\/\s*([\d.]+)\s*Bath\s+([\d,]+)\s*sq\.?\s*ft/gi)) {
+      add({ name: m[5] + ' sq ft · ' + m[2] + ' mo', low: m[1], beds: +m[3], baths: +m[4], sqft: moneyNumber(m[5]) });
+    }
+  } else if (place.id === 'instrata') {
+    for (const m of text.matchAll(/\b([\w-]+)\s+(\d+)\s*Bedrooms?\s*\|\s*([\d.]+)\s*Bathrooms?\s+Starting at:\s*\$\s*([\d,]+)\s+Sqft:\s*([\d,]+)/gi)) {
+      add({ name: m[1], beds: +m[2], baths: +m[3], low: m[4], sqft: moneyNumber(m[5]) });
+    }
+  }
+  return plans;
 }
 
 const exactRoomDimensions = {
@@ -248,25 +302,21 @@ const floorplanQuery = `query ApartmentComplex($locationUrn: String!, $moveInDat
   }
 }`;
 
-export async function scrapeRents(place) {
-  const page = await readText(place.website);
-  if (/Just a moment|cf-browser-verification|Attention Required/i.test(page.slice(0, 2500))) {
-    throw new Error('Their website asked for a browser check.');
-  }
+async function providerPlans(place, page) {
   let plans = null;
   if (place.kind === 'jonah') plans = await addJonahImages(parseJonah(page, place.website));
-  if (place.kind === 'realpage') {
-    const propertyId = page.match(/propertyId\s*=\s*'(\d+)'/)?.[1];
-    const apiKey = page.match(/apiKey:\s*'([0-9a-f-]{36})'/i)?.[1];
+  if (place.kind === 'realpage' || (place.kind === 'catalog' && page.includes('api.ws.realpage.com'))) {
+    const propertyId = page.match(/propertyId["']?\s*[:=]\s*["']?(\d+)/)?.[1];
+    const apiKey = page.match(/apiKey["']?\s*:\s*["']([0-9a-f-]{36})["']/i)?.[1];
     if (!propertyId || !apiKey) throw new Error('The price list was not on the page.');
     const data = await readJson(`https://api.ws.realpage.com/v2/property/${propertyId}/floorplans`, { headers: { 'x-ws-authkey': apiKey } });
     plans = await addRealPageImages(place, parseRealpage(data));
   }
-  if (place.kind === 'schema') plans = parseSchemaOffers(page);
+
   if (place.kind === 'cards') plans = parseFloorplanCards(page);
-  if (place.kind === 'catalog') plans = parseCatalog(page, place.website);
-  if (place.kind === 'g5') {
-    const locationUrn = page.match(/"locationUrn":\s*"(g5-cl-[a-z0-9-]+)"/)?.[1];
+
+  if (place.kind === 'g5' || (place.kind === 'catalog' && page.includes('g5-cl-'))) {
+    const locationUrn = page.match(/"locationUrn"\s*:\s*"(g5-cl-[a-z0-9-]+)"/)?.[1];
     if (!locationUrn) throw new Error('The price list was not on the page.');
     const today = new Date().toISOString().slice(0, 10);
     const data = await readJson('https://inventory.g5marketingcloud.com/graphql', {
@@ -275,6 +325,25 @@ export async function scrapeRents(place) {
       body: JSON.stringify({ query: floorplanQuery, variables: { locationUrn, moveInDate: today } }),
     });
     plans = parseG5(data);
+  }
+  return plans;
+}
+
+export async function scrapeRents(place) {
+  if (!place.website) throw new Error('No pricing page configured.');
+  const page = await readText(place.website);
+  if (/Just a moment|cf-browser-verification|Attention Required/i.test(page.slice(0, 2500))) {
+    throw new Error('Their website asked for a browser check.');
+  }
+  let plans = await providerPlans(place, page).catch(() => null);
+  const priced = items => items?.filter(item => item.low > 0).length || 0;
+  if (!priced(plans)) {
+    // Try other public formats on this same property page if a provider
+    // changed platforms, omitted prices or returned an unavailable feed.
+    const sources = [parseListingText(page, place), parseCatalog(page, place.website), parseSchemaOffers(page)];
+    for (const candidate of sources) {
+      if (candidate?.length && (!plans?.length || priced(candidate) > priced(plans))) plans = candidate;
+    }
   }
   if (!plans?.length) throw new Error('No prices were listed.');
   return { plans: annotatePlans(place.id, addPublishedPlanImages(plans, page, place.website)) };
